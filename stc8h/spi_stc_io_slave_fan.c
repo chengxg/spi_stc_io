@@ -14,6 +14,12 @@
  * 硬件/编译: STC8H1K08T/STC8H1K17T @ 24MHz (STC-ISP 烧录 IRC=24MHz), Keil C51;
  *   依赖 lib/delay.h.
  *
+ * @version V1.2.0  2026-12-17  工作指示灯 (P1.3) 模式可由主机配置: 新帧 FT_LED_CFG (0x07),
+ *                              BLINK (默认, 同原 0.5s 翻转) / ON 常亮 / SLOW 慢闪 / OFF 常灭.
+ *                              配套主控固件 V1.9.0 (reg 0x2A), 主机 spi_stc_io.py V1.10.5
+ *                              (命令 STC_IO_LED_MODE).
+ * @version V1.1.0  2026-09-10  FT_STATS_CLEAR (0x06): 主控重启清 tx_err_count (链路统计
+ *                              随主控固件重启重新计; 配套主控固件 V1.4.0)
  * @version V1.0.0  2026-08-16  实现 SPI 转 10 路串口总线的非实时 IO 扩展
  *
  * Copyright (C) 2026  b站-仁泉之子
@@ -40,12 +46,13 @@
 //   PIN_8..11 = 空 (0xFF)
 //   P3.0 P3.1 = UART1 下载/调试, 不参与 IO
 //   P1.0 P1.1 = UART2 通信, 不参与 IO
-//   P1.3 = 工作闪烁指示 (高电平亮; led_init 推挽 0.5s 翻转, 不参与 IO)
+//   P1.3 = 工作闪烁指示 (高电平亮; 模式由主机 FT_LED_CFG 配置, 默认 0.5s 翻转; led_init 推挽, 不参与 IO)
 //
 // 协议: 与 STC32G 主控固件 (spi_stc32_io_master.c) 对齐的可变长子帧
 //   请求 (主->从): [A5, 5A, TYPE, LEN, payload[LEN], CRC8]
 //   应答 (从->主): [A5, TYPE, STATUS, payload, CRC8]
-//   TYPE: 0x01 IO_SYNC / 0x02 PWM_CFG / 0x03 PWM_DUTY / 0x04 ADC_CFG / 0x05 POLL
+//   TYPE: 0x01 IO_SYNC / 0x02 PWM_CFG / 0x03 PWM_DUTY / 0x04 ADC_CFG / 0x05 POLL / 0x06 STATS_CLEAR
+//         0x07 LED_CFG (指示灯模式, 2B payload)
 //   CRC8-ATM: poly 0x07, init 0x00, 覆盖 A5..payload 末字节
 //
 #define boolean unsigned char
@@ -117,6 +124,16 @@ code struct PinMap pin_map[PINS_PER_CHANNEL] = {
 #define FT_PWM_DUTY 0x03
 #define FT_ADC_CFG 0x04
 #define FT_POLL 0x05
+#define FT_STATS_CLEAR 0x06 /* 主控重启清统计: 清 tx_err_count (应答 4B 无 payload) */
+#define FT_LED_CFG 0x07     /* 工作指示灯模式: payload LED_MODE(2, 低字节有效); 应答 4B 无 payload */
+// 工作指示灯 (P1.3) 模式 (主机 FT_LED_CFG 下发; 模式号与喷头板固件一致). 表见工作指示灯段.
+#define LED_MODE_BLINK 0 /* 0.5s 亮 / 0.5s 灭 (默认) */
+#define LED_MODE_ON 1    /* 常亮 */
+#define LED_MODE_SLOW 2  /* 1s 亮 / 1s 灭 */
+#define LED_MODE_OFF 3   /* 常灭 */
+#define LED_MODE_COUNT 4
+uint8 led_mode = LED_MODE_BLINK; /* 断电复位回默认 */
+uint8 led_div = 0;               /* 周期内计数 (100ms 节拍) */
 #define FRAME_HDR_REQ0 0xA5
 #define FRAME_HDR_REQ1 0x5A
 #define FRAME_HDR_RSP 0xA5
@@ -712,6 +729,20 @@ void process_request(void)
         regs[REG_ADC_EN] = ((uint16)rx_buf[p] << 8) | rx_buf[p + 1];
         regs[REG_ADC_EN] &= 0x0FFF;
     }
+    else if (type == FT_STATS_CLEAR)
+    {
+        /* 主控重启清链路统计: 清累计请求丢包数 (tx_err_count 跨主控重启残留, 会经
+           FT_POLL 回填主控 ch_tx_loss 污染新会话丢包率), STC_IO_STATS 从主控固件
+           重启起重新计. 主控 channels_init 置 DIRTY_STATS_CLEAR, 使能后首帧发本类型,
+           ACK 才清脏 (失败重发, 保障送达). */
+        tx_err_count = 0;
+    }
+    else if (type == FT_LED_CFG && len >= 2)
+    {
+        /* payload: LED_MODE(2, 低字节有效): 工作指示灯模式, 越界值回落默认闪烁 */
+        led_mode = (rx_buf[p + 1] < LED_MODE_COUNT) ? rx_buf[p + 1] : LED_MODE_BLINK;
+        led_div = 0; /* 模式变更, 相位从头开始 */
+    }
     /* FT_POLL: 无 payload, 仅回 INPUT+ADC_VAL (ADC_EN=0 -> 应答 8+2 字节固定长度) */
 
     send_response(build_response(type));
@@ -863,21 +894,38 @@ void rx_timeout_check(void)
 //========================================================================
 // ---------------------- 工作指示灯 (P1.3 闪烁) --------------------------
 //========================================================================
-// P1.3 接工作指示, 每 0.5s 翻转一次 (1Hz), 表示程序正常运行 (JSTime 驱动).
+// P1.3 接工作指示, 默认 0.5s 亮 / 0.5s 灭 (1Hz), 表示程序正常运行. 正常态模式由主机配置
+// (FT_LED_CFG, 断电复位回默认 BLINK): BLINK / ON 常亮 / SLOW 慢闪 / OFF 常灭.
+// 实现以 100ms 固定节拍 + 模式表 {周期, 点亮时长} (单位: 节拍数).
 // 推挽输出, 不在 IO 引脚映射表 (PIN_VALID_MASK) 内, 不与 IO/PWM 冲突.
+// 模式号 LED_MODE_* 与 led_mode/led_div 定义在帧类型段 (process_request 要用).
+struct LedPattern
+{
+    uint8 period; /* 周期 (100ms 节拍数) */
+    uint8 on;     /* 每周期点亮时长 (100ms 节拍数) */
+};
+code struct LedPattern led_pattern[LED_MODE_COUNT] = {
+    {10, 5},  /* BLINK */
+    {1, 1},   /* ON */
+    {20, 10}, /* SLOW */
+    {1, 0}    /* OFF */
+};
 uint32 ledTimerId = 0;
 void led_toggle(void)
 {
-    LED_PIN = !LED_PIN; /* P1.3 闪烁 */
+    led_div++;
+    if (led_div >= led_pattern[led_mode].period)
+        led_div = 0;
+    LED_PIN = (led_div < led_pattern[led_mode].on); /* P1.3 */
 }
-// 初始化 LED: P1.3 推挽输出, 起始灭, 注册 500ms 翻转回调.
+// 初始化 LED: P1.3 推挽输出, 起始灭, 注册 100ms 节拍回调 (模式表决定亮灭).
 void led_init(void)
 {
     uint8 m = 1 << 3; /* P1.3 闪烁 */
     P1M1 &= ~m;
     P1M0 |= m;   /* P1.3 推挽 (M1=0,M0=1) */
     LED_PIN = 0; /* 起始灭 */
-    ledTimerId = setInterval(led_toggle, 500);
+    ledTimerId = setInterval(led_toggle, 100);
 }
 //========================================================================
 // ---------------------- 工作指示灯  结束--------------------------------
@@ -922,7 +970,7 @@ void main(void)
     apply_direction();
     apply_pullup();
     EA = 1; /* 开总中断 */
-    /* 工作指示灯: P1.3 每 0.5s 翻转 (JSTime 驱动) */
+    /* 工作指示灯: P1.3 默认 0.5s 亮灭, 模式可由主机配置 (JSTime 100ms 节拍驱动) */
     led_init();
     /* 软件 PWM: JSTime 软定时器驱动 (PWM_TICK_US 节拍), 与主机 local_pwm_scan 一致; Timer1 空闲 */
     setInterval_us(pwm_scan, PWM_TICK_US);

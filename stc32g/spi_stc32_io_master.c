@@ -15,7 +15,8 @@
  *
  * 本固件职责:
  *   - SPI 从机 (Mode 3, MSB first, SS=P1.2): 2 字节寄存器地址 [CH, REG_TYPE],
- *     16/32-bit 读写; ISR 线性逐帧重入, 支持主机把多帧拼进一次 CS 脉冲批量访问.
+ *     16/32-bit 读写 + 双 16-bit 读 (byte2=REG2, V1.2); ISR 线性逐帧重入,
+ *     支持主机把多帧拼进一次 CS 脉冲批量访问.
  *   - 影子寄存器表 channels[ch].regs[]: 主机只写影子, 本固件按 dirty 标志懒转发
  *     (小板确认收妥才清 dirty, 失败自动重发), 周期 FT_POLL 拉回 INPUT/ADC/错误计数.
  *   - 4 个硬件 UART + 引脚分时复用 = 10 路单线半双工 1Mbps, 各 UART 独立状态机
@@ -23,12 +24,91 @@
  *   - 可靠性与安全: 小板失联探测/恢复 + 强制全量重同步; spi_watchdog (2s 无 SPI
  *     事务即清 DATA, 关断加热输出); 每通道收发丢包计数 (reg 0x25/0x26, 32-bit 读);
  *     重启握手标志 (每帧 STATUS bit1 捎带, 主机零额外读检测).
+ *   - 多热端工具切换支持 (reg 0x27 通道挂起掩码): 热端换接窗口静默公共/空槽通道
+ *     (防双 TX 电气冲突与幽灵应答), 幽灵应答过滤 (应答 TYPE != 请求 TYPE 即丢弃),
+ *     挂起恢复探活 + 全量重同步; 逻辑通道路由表 (reg 0x29): 小板随热端换线时主机
+ *     仍按逻辑通道读写, 换线/挂起/失联期间影子保留末次值.
  *
  * 硬件/编译: STC32G8K64, IRC 40MHz (PLL_NO), Keil C251;
  *   依赖 lib/ (rcclock / UART / ADC / delay / eeprom).
  * 配套从机固件: src/stc8h/spi_stc_io_slave_head.c (喷头板),
  *               src/stc8h/spi_stc_io_slave_fan.c (8 路风扇板).
  *
+ * @version V1.9.0  2026-12-17  小板指示灯模式配置: 新诊断寄存器 REG_DIAG_LED_MODE (0x2A,
+ *                              每通道, 16-bit 读写) + 新帧 FT_LED_CFG (0x07, 2B payload, 应答 4B).
+ *                              主机写 0x2A -> 存 ch_led_mode[] + 置 DIRTY_LED_CFG, 懒转发, ACK 才
+ *                              清脏; 失联恢复全量重同步带本位 (小板断电复位后自动重发). 不置
+ *                              enabled (同 0x28/0x29 诊断写). 旧小板对未知 type 回 4B: 不死锁,
+ *                              仅模式不变. 主机命令 STC_IO_LED_MODE (spi_stc_io.py V1.10.5).
+ *@version V1.8.1  2026-12-16  修复 V1.8.0 pick_next_enabled 的 UART 号错位一位:
+ *                              hw_uarts[] 下标 uart_idx 为 0..3 (0=UART1), 而 channel_mux[]
+ *                              .uart_id 为 1..4, V1.8.0 直接比较二者: 0 号状态机永远选不出
+ *                              通道, 1..3 号状态机选中 UART1 的通道、用 UART1 硬件发送却等
+ *                              待各自串口的完成事件 -> 事务无法完成, 实际没有任何通道被轮询.
+ *                              现象 (2026-12-16 实机): 所有通道 STATUS 恒不报失联 (上电
+ *                              link_lost=0 的假"链接"), 主机 WAIT_LINK EXPECT=LOST 逐个超时 /
+ *                              开机检测误报"所有热端都在停靠坞" / 看门狗报"公共线上有小板
+ *                              但所有停靠位都被占用", 且收不到任何小板数据.
+ *                              改为 uart_id == uart_idx+1 (仅此一处比较, 其余调用均直接传
+ *                              channel_mux[].uart_id, 不受影响).
+ *                              同轮一并修复 pick_next_enabled 轮转漏掉 hint 自身: 循环
+ *                              k=1..NUM_CHANNELS-1 只考察 hint 之外的通道, 本串口仅有
+ *                              一个可轮询通道时发完一帧 (发包=1) 后再也选不中 -> 该串口
+ *                              停摆, 通道既收不到数据也攒不满 LINK_LOST_THRES 次超时而
+ *                              永远不报失联 (空坞被当成"在位"). 改为 k<=NUM_CHANNELS,
+ *                              最后一轮绕回 hint 自身.
+ * @version V1.8.0  2026-12-16  逻辑通道路由表 (reg 0x29) + 换接期间影子保留末次值:
+ *                              多热端换接的"逻辑通道走哪根线"由本固件承担 (原为主机把 SPI
+ *                              CH 字节改写成公共通道号): 主机始终按逻辑通道 (热端的停靠通道)
+ *                              读写, 写 reg 0x29 指定该逻辑通道当前使用的物理线 (在工具头上
+ *                              = 公共线, 在停靠坞 = 自己的线). 每个寄存器块只属于一块小板,
+ *                              公共线不再被多个逻辑通道先后共用. 由此:
+ *                              ① 挂起/失联/换线不再清 REG_INPUT 与 F0 影子 (原 V1.7.1 兜底
+ *                                 针对的"跨占用者陈值"按构造不再发生), STATUS 仍如实报失联,
+ *                                 主机在失联期间读到的是末次值而非全 0 / raw=0;
+ *                              ② 换线按"保守失联 + ADC_CFG 短帧探活 + 成功后全量重同步"处理,
+ *                                 小板掉电复位与否都能恢复;
+ *                              ③ 一根线同一时刻只由一个逻辑通道收发 (line_owner): 被路由接管
+ *                                 的线, 其自身逻辑通道不再轮询. 挂起掩码 (reg 0x27) 仍按
+ *                                 物理线号: 挂起某根线即静默当时使用该线的逻辑通道.
+ *                              需配套主机 spi_stc_io.py V1.10.0 (不再改写 CH 字节).
+ * @version V1.7.1  2026-11-26  ch_suspend_task 挂起作废 ADC 数据槽 (F0, 仅非 PWM 脚):
+ *                              实机 klippy(70).log (2026-11-25) 公共线恒显 148.9°C 数小时 --
+ *                              主机侧后写覆盖把本固件 ADC_EN 影子清零, 复位小板默认 0x012E
+ *                              的 adc_en 又被 ADC_CFG(0) 抹掉, FT_POLL 两侧同为空载 8 字节
+ *                              长度恰好匹配 -> 链路"健康"零失联零丢包, F0 影子冻结上一
+ *                              占用者末值且永远等不到新数据覆盖, 主机全部护栏绕过 (根因
+ *                              与配套主机修复见 spi_stc_io.py V1.7.1). 固件侧兜底: 挂起即
+ *                              清非 PWM 脚 F0 (同 REG_INPUT 清零思路), 主机读 raw=0 走
+ *                              'zero' 异常路径报警可见, 不再静默显示陈值.
+ * @version V1.4.2  2026-11-19  REG_DATA 同值写不再吞: apply_write 原仅当影子值变化才置
+ *                              DIRTY_DATA (省流优化, 注释明言给"Klipper 重复 SET_PIN 同值
+ *                              不重发"让路), 但主机写无回执 (spi_send 单向下发) 且主机侧一切
+ *                              自愈机制 (spi_stc_io.py V1.6.6 state_repush 幂等重推 / V1.6.8
+ *                              看门狗 OFF 心跳) 全是同值帧 -- 末次 OFF 帧丢失后影子已 0,
+ *                              同值重推被本抑制吞掉 = 小板永久恒 ON: T4 三次 150->300°C 热失控
+ *                              (2026-11-16/17/18, klippy(63)(66).log; 11-18 全程链路活着,
+ *                              看门狗 forcing OFF 触发后温度仍 192->300 为决定性证据).
+ *                              现同值 DATA 写也置脏: 懒转发 + ACK 重试 + 失联全量重同步
+ *                              语义保证送达, 任意丢帧 <=2s (主机重推周期) 收敛. 与主机侧
+ *                              V1.6.9 载波位翻转 (翻转输入脚 DATA 位使帧值恒不同, 绕过
+ *                              本抑制) 互为双保险, 新旧主机固件搭配均有效.
+ * @version V1.4.1  2026-09-15  运行期清链路统计: 新诊断写寄存器 REG_DIAG_STATS_CLEAR (0x28,
+ *                              每通道), 写即清 ch_tx_total/ch_tx_loss/ch_rx_loss (bit31 断链
+ *                              镜像按当前 link_lost 重置) + 置 DIRTY_STATS_CLEAR 复用重启清
+ *                              逻辑发 FT_STATS_CLEAR 清小板 tx_err_count. 主机 STC_IO_STATS
+ *                              CLEAR=1 调用 (长压测分段测丢包率; 16位计数器饱和后须清零再用).
+ *                              附带收紧 apply_write: enabled 仅对表内 reg 置位 (表外/未定义
+ *                              reg 的写不再把通道挂上轮询), 写路径守卫改 spi_isr_c!=NULL
+ *                              (防非法 CH 时陈旧 spi_xact_ch 经 NULL 指针误写)
+ * @version V1.4.0  2026-09-10  重启清链路统计: 新帧 FT_STATS_CLEAR, 重启后对每通道先发
+ *                              (最高优先级, ACK 重发保障) 令小板清 tx_err_count -- 小板不随
+ *                              主控重启, 旧累计值会经首轮 FT_POLL 回填 ch_tx_loss 污染新会话
+ *                              丢包率; 旧小板未知 type 亦回 4B 应答 (不死锁), 仅沿用旧计数
+ * @version V1.3.0  2026-09-09  16 IO/通道: DIR/DATA/PULLUP/INPUT 位图扩至 bit12-15 (纯 IO, 无
+ *                              F0/F1 槽位, PWM/ADC 仍限前 12 脚); WS2812 槽位解绑 pin9 (由小板解释)
+ * @version V1.2.0  2026-09-09  双 16-bit 读事务 (byte2=REG2): 读 ADC 捎带 REG_INPUT 一次回两值
+ * @version V1.1.0  2026-09-07  多热端工具切换: 通道挂起掩码 (reg 0x27) + 幽灵应答过滤
  * @version V1.0.0  2026-08-16  实现 SPI 转 10 路串口总线的非实时 IO 扩展
  *
  * Copyright (C) 2026  b站-仁泉之子
@@ -443,22 +523,26 @@ void receiveUartDataCallback(uint8 *buffer, uint8 length)
 // ---------------------- STC32G IO 转发核心  开始-------------------------
 //========================================================================
 // STC32G 作为纯数据转发器: SPI(主机Klipper MCU) <--> 单线UART(STC8H小板)
-// 11个逻辑通道(P0..P10), 每通道12个IO, 共132个IO (P0=本机本地, P1..P10 经UART转发).
+// 11个逻辑通道(P0..P10), 每通道16个IO (前12个带PWM/ADC数据槽位, 后4个纯IO无槽位),
+// (P0=本机本地, P1..P10 经UART转发).
 // 4个硬件UART + 引脚复用 = 10路单线通道, 分时轮询.
 // 协议详见 klippy/extras/spi_stc32g_io.md
 
 #define NUM_CHANNELS 11 // P0..P10 (CH0=P0 为本机本地节点, 不经UART转发)
-#define PINS_PER_CHANNEL 12
+#define PINS_PER_CHANNEL 12 // 有 F0/F1 数据槽位的引脚数 (PWM period/duty, ADC_VAL)
+#define IO_PER_CHANNEL 16   // IO 引脚总数: 前 12 带数据槽位, 后 4 纯 IO (仅 DIR/DATA/PULLUP/INPUT 位图)
 #define NUM_HW_UARTS 4      // 硬件串口数
 #define HW_UART_BRT 1000000 // 硬件串口波特率
 
 // ---- SPI 寄存器类型 (与主机 spi_stc32g_io.py 的 REG_TYPE 一致) ----
+// DIR/DATA/PULLUP/INPUT: bits 0-15 全有效 (V1.3.0: 前 12 脚带数据槽位, 后 4 脚纯 IO);
+// PWM_EN/ADC_EN: 仅 bits 0-11 (后 4 脚无 F0/F1 槽位, 写入被掩码).
 #define REG_DIR 0x01
 #define REG_DATA 0x02
 #define REG_PULLUP 0x03
 #define REG_INPUT 0x04       // 只读, 来自小板
-#define REG_PWM_EN 0x05      // bits 0-11 (取消分区, 12 脚统一; bit9=WS2812 触发)
-#define REG_ADC_EN 0x06      // bits 0-11 (取消分区, 12 脚统一)
+#define REG_PWM_EN 0x05      // bits 0-11 (12 脚统一; 任一槽位 bit 可由小板作 WS2812 触发, 不再固定 pin9)
+#define REG_ADC_EN 0x06      // bits 0-11 (12 脚统一; 后 4 脚无 ADC)
 #define REG_PIN_F0_BASE 0x07 // + n (n=0..11): F0 = PWM_PERIOD(PWM模式,可写) / ADC_VAL(ADC模式,只读)
 #define REG_PIN_F1_BASE 0x13 // + n (n=0..11): F1 = PWM_DUTY(PWM模式,可写) / 调试(ADC模式,只读)
 #define CMD_READ_BIT 0x80
@@ -484,6 +568,39 @@ void receiveUartDataCallback(uint8 *buffer, uint8 length)
 // STCG_IO_STATS 经两次 32-bit 读: TX_TOTAL_LO(0x25)=发包总量+断链, LOSS(0x26)=发送/接受错误计数.
 #define REG_DIAG_TX_TOTAL_LO 0x25 /* 32-bit 读: 发包总量低/高16位 (v1.bit15=断链标志镜像); 16-bit 读返 0 */
 #define REG_DIAG_LOSS 0x26        /* 32-bit 读: v0=发送错误(主机->小板丢包=tx_err_count), v1=接受错误(小板->主机丢包); 16-bit 读返 0 */
+// 通道挂起掩码 (通道无关全局诊断, 16-bit 读写): bit ch=1 挂起通道 ch 的 UART 轮询 (完全不发不收).
+// 多热端工具切换 (小板随热端移动) 两个用途:
+//   ① 换接窗口静默公共通道: 热端换接时工具头触点与停靠坞触点短暂同时接触, 两条 UART 线
+//      的 TX (推挽) 会经小板 RX 互打 (电气冲突), 且小板应答同时出现在两线 RX, 被非请求线
+//      的 RX 捕获成"幽灵应答" (误清 dirty 丢命令/污染影子状态).
+//   ② 静默空槽位: 活动工具的停靠槽无小板, 持续轮询每轮 ~2ms 超时 (拖慢同 UART 其他通道
+//      轮询节奏) + rx_loss 噪声计数.
+// 挂起变迁语义 (主循环 ch_suspend_task 应用): 挂起 -> 立即标失联 (STATUS 如实上报);
+// 恢复 -> 置 DIRTY_ADC_EN 发短帧探活, 应答成功走失联恢复路径全量重同步 (小板换接触点
+// 断电复位后寄存器全丢, 须整表重推). bit0=P0 本地节点不经 UART, 写入被屏蔽.
+// 掩码位按物理线号: bit line=1 -> 使用该线的逻辑通道 (line_owner[line], 见 REG_DIAG_CH_ROUTE)
+// 不参与轮询. 挂起/失联均不清 REG_INPUT / F0 影子 (V1.8.0: 寄存器块只属于一块小板,
+// 保留末次值; 是否可信看 STATUS bit0).
+#define REG_DIAG_CH_SUSPEND 0x27  /* 16-bit 读: 当前挂起掩码 (ch_suspend_pending); 16-bit 写: 设置挂起掩码 */
+// 逻辑通道路由表 (每通道, 经 CH 字节寻址, 16-bit 读写, 固件 V1.8.0): 写 0x29 DATA=物理线号
+// (1..10) 即令逻辑通道 CH 改用该线收发; 读 0x29 返回该逻辑通道当前使用的线号 (已生效值).
+// 多热端工具切换 (小板随热端移动): 热端在工具头上 -> 其逻辑通道路由到公共线; 在停靠坞 ->
+// 路由回自己的线 (恒等). 主机始终按逻辑通道读写, SPI CH 字节不再改写.
+// 应用规则 (主循环 ch_route_task): 该通道有帧在途时延后到事务结束; 换线后保守标失联 +
+// ADC_CFG 短帧探活 + 成功后全量重同步. 一根线同一时刻只由一个逻辑通道收发 (line_owner).
+#define REG_DIAG_CH_ROUTE 0x29    /* 16-bit 读: 该逻辑通道当前物理线号; 16-bit 写: DATA=物理线号 (1..10) */
+// 运行期清链路统计 (每通道, 经 CH 字节寻址; 16-bit 写, 固件 V1.4.1): 写 0x28 (值忽略) 清该通道
+// ch_tx_total (bit31 断链镜像按当前 link_lost 重置)/ch_tx_loss/ch_rx_loss, 并置 DIRTY_STATS_CLEAR
+// 复用重启清逻辑发 FT_STATS_CLEAR 清小板 tx_err_count -- tx_loss 是 FT_POLL 回传的小板绝对值,
+// 只清主控侧会被下轮 POLL 旧值立即回填 (ACK 时再清一次 tx_loss 防抢先 POLL 带回旧快照).
+// 长压测分段测丢包率用 (16位计数器饱和封顶后百分比失真). 不置 enabled (诊断写, 不唤醒
+// 未使用通道轮询). 旧固件无此分支, 写 0x28 落默认路径忽略 (无害降级, 仅不清).
+#define REG_DIAG_STATS_CLEAR 0x28 /* 16-bit 写: 清该通道链路三计数 + 小板 tx_err_count (值忽略); 读返 0 */
+// 小板工作指示灯模式 (每通道, 经 CH 字节寻址, 固件 V1.9.0; 16-bit 读写): 写 DATA 低字节 = 模式号,
+// 固件存 ch_led_mode[] 并置 DIRTY_LED_CFG, 经 FT_LED_CFG 帧下发小板 (小板断电复位即回默认,
+// 故须可重发: 失联恢复全量重同步带本位). 读返回固件存的模式号. 不置 enabled (诊断写).
+// 仅喷头小板 V2.8.0+ / 风扇小板 V1.2.0+ 认识 FT_LED_CFG; 其他/旧小板对未知 type 回 4B 应答, 模式不变.
+#define REG_DIAG_LED_MODE 0x2A   /* 16-bit 写: DATA=指示灯模式; 16-bit 读: 模式号 */
 #define STATUS_LINK_LOST 0x01     // 本通道STC8H小板失联
 #define STATUS_REBOOTED 0x02      // STC32G刚重启 (boot_sync_flag!=0, 通道无关全局位, 搭每帧STATUS捎带, 主机零额外读)
 #define STATUS_SPI_ERROR 0x80     // SPI协议错误(如非法CH)
@@ -495,6 +612,8 @@ void receiveUartDataCallback(uint8 *buffer, uint8 length)
 #define DIRTY_PWM_CFG 0x08  // PWM_EN / PWM_PERIOD
 #define DIRTY_PWM_DUTY 0x10 // 某个 PWM_DUTY[n]
 #define DIRTY_ADC_EN 0x20
+#define DIRTY_STATS_CLEAR 0x40 // 重启清小板统计: channels_init 置位, build_req_frame 最高优先级发 FT_STATS_CLEAR, ACK 才清 (失败重发)
+#define DIRTY_LED_CFG 0x80 // 小板指示灯模式待下发 (主机写 0x2A / 失联恢复置位), 发 FT_LED_CFG, ACK 才清
 // 最多连续 dirty 帧不发 FT_POLL 的轮数. 超过则强制插一次 FT_POLL 刷新 ADC 影子,
 // 防持续标脏的 dirty (如 PWM 风扇周期更新 duty -> DIRTY_PWM_DUTY) 把 FT_POLL 饿死,
 // 致 ADC 影子冻结 -> host 温度不更新 ("有时设加热目标才更新"). 每轮 ~2ms, 8 轮 ~16ms 内必刷新.
@@ -506,6 +625,8 @@ void receiveUartDataCallback(uint8 *buffer, uint8 length)
 #define FT_PWM_DUTY 0x03
 #define FT_ADC_CFG 0x04
 #define FT_POLL 0x05
+#define FT_STATS_CLEAR 0x06 /* 重启清统计: 小板清 tx_err_count (应答 4B 无 payload, 同 PWM_CFG/ADC_CFG; 旧小板未知 type 亦回 4B 兜底) */
+#define FT_LED_CFG 0x07       /* 小板指示灯模式: LED_MODE(2, 低字节有效), 应答 4B 无 payload (旧小板未知 type 亦回 4B) */
 #define FRAME_HDR_REQ0 0xA5
 #define FRAME_HDR_REQ1 0x5A
 #define FRAME_HDR_RSP 0xA5
@@ -528,9 +649,10 @@ struct UartMux
   uint8 uart_id;
   uint8 mux_group;
 };
-// 通道号 = P 号 = SPI CH 字节. P0=本机本地(不经UART); P1..P10 经4个硬件UART的引脚
-// 复用转发到 STC8H 小板. P 顺序按 PCB/物理布局编排, 不按 UART 连续分组 (UART1 的通道
-// 散布在 P1/P2/P6/P10), 故 UART 轮询调度用显式通道列表 uart_ch_list (见下), 非连续区间.
+// 本表按物理线号索引 (= P 号). P0=本机本地(不经UART); P1..P10 经4个硬件UART的引脚
+// 复用转发到 STC8H 小板. P 顺序按 PCB/物理布局编排, 不按 UART 连续分组 (UART1 的线
+// 散布在 P1/P2/P6/P10), 故 UART 轮询调度按 ch_line[] 现查各线所属 UART (见下).
+// 逻辑通道 (SPI CH 字节) 用哪根线由 ch_line[] 决定 (V1.8.0 路由表, 上电恒等).
 // (uart_id, mux_group): uart_id=1..4 选硬件串口, mux_group 选该串口的引脚复用组
 // (UART1 有4组 mux 0..3, UART2/3/4 各2组 mux 0..1). uart_id=0 哨兵=本地节点.
 code struct UartMux channel_mux[NUM_CHANNELS] = {
@@ -572,6 +694,10 @@ struct Channel channels[NUM_CHANNELS]; /* 去 xdata -> edata (快速 RAM), 加�
 uint32 ch_tx_total[NUM_CHANNELS];
 uint16 ch_tx_loss[NUM_CHANNELS];
 uint16 ch_rx_loss[NUM_CHANNELS];
+
+/* 每通道小板指示灯模式 (REG_DIAG_LED_MODE 0x2A 写入, 经 FT_LED_CFG 下发; 不入 regs pin 槽位).
+   P0 本地节点无小板, 恒 0. */
+uint8 ch_led_mode[NUM_CHANNELS];
 
 // ---- reg_type -> dirty 位 查表 (0=只读/非法, 写忽略) ----
 // setup 时 reg_lut_init() 填充. SPI 写路径用其去分支 (免 local/转发双 switch).
@@ -631,6 +757,32 @@ static uint32 last_spi_us = 0; // 上次SPI事务时间 (链路掉线看门狗)
 // 0=已同步, 0xA5A5=刚启动待主机重推 (每次复位都经 crt+setup 重置为 0xA5A5).
 uint16 boot_sync_flag = 0;
 
+// ---- 通道挂起掩码 (REG_DIAG_CH_SUSPEND 0x27, 多热端工具切换用) ----
+// ch_suspend:         已生效掩码 (主循环+ISR 读). bit ch=1 -> ch 通道不参与 UART 轮询.
+// ch_suspend_pending: SPI ISR 写入的待应用掩码 (主机写 0x27 只置此+标志, 不在 ISR 里动
+//                    channels[]/调度 — ISR 时序脆弱, 变迁逻辑留给主循环 ch_suspend_task).
+// ch_suspend_written: ISR 置位 "有新掩码待应用", 主循环取走后清零.
+// 必须 uint16: bit10=P10. 8051 16-bit 访问非原子, 主循环读 pending 前后须 EA=0.
+// 掩码 bit0 (P0) 屏蔽: 本地节点不经 UART, 挂起无意义. 上电默认 0=全不挂起.
+uint16 ch_suspend = 0;
+volatile uint16 ch_suspend_pending = 0;
+volatile uint8 ch_suspend_written = 0;
+
+// ---- 逻辑通道路由表 (REG_DIAG_CH_ROUTE 0x29, 多热端工具切换用) ----
+// ch_line[ch]:     逻辑通道 ch 当前使用的物理线号 (channel_mux 下标 = UART + 引脚复用组).
+//                  上电恒等 (ch_line[ch]=ch), 不写 0x29 时与旧固件行为一致.
+// line_owner[line]: 物理线 line 当前由哪个逻辑通道收发. 无路由时恒等; 某逻辑通道路由到
+//                  line 后接管该线, line 自身的逻辑通道不再轮询 (一根线只接一块小板).
+//                  由 ch_route_rebuild() 在换线后重建, 调度 (pick_next_enabled) 与挂起任务按它判定.
+// ch_route_pending[] / ch_route_dirty: SPI ISR 写入的待应用路由 (bit ch=1 -> ch_route_pending[ch]
+//                  待生效). ISR 不动 ch_line/line_owner -- 该通道可能正有帧在途, 事务收尾
+//                  (停 DMA/切引脚复用) 须沿用发起时的线; 应用留给主循环 ch_route_task.
+// 必须 uint16: bit10=P10. 8051 16-bit 访问非原子, 主循环清脏位前后须 EA=0.
+uint8 ch_line[NUM_CHANNELS];
+uint8 line_owner[NUM_CHANNELS];
+volatile uint8 ch_route_pending[NUM_CHANNELS];
+volatile uint16 ch_route_dirty = 0;
+
 // ---- CRC8-ATM (poly 0x07, init 0x00), 与既有桥接固件一致 ----
 uint8 crc8_atm(uint8 *buf, uint8 len)
 {
@@ -660,7 +812,7 @@ void channels_init(void)
     for (i = 0; i < REG_TABLE_SIZE; i++)
       channels[ch].regs[i] = 0x0000;
     channels[ch].regs[REG_DIR] = 0xFFFF;
-    channels[ch].dirty_mask = 0;
+    channels[ch].dirty_mask = (ch == LOCAL_CH) ? 0 : DIRTY_STATS_CLEAR; /* 重启清小板统计: 通道使能后首帧发 FT_STATS_CLEAR (小板 tx_err_count 跨主控重启残留) */
     channels[ch].miss_count = 0;
     channels[ch].link_lost = 0;
     channels[ch].poll_gap = 0;
@@ -669,6 +821,27 @@ void channels_init(void)
     ch_tx_total[ch] = 0;
     ch_tx_loss[ch] = 0;
     ch_rx_loss[ch] = 0;
+    ch_led_mode[ch] = 0; /* 指示灯模式上电为 0 (闪烁), 等主机下发 */
+    /* 路由表上电恒等: 每个逻辑通道走自己的线 */
+    ch_line[ch] = ch;
+    line_owner[ch] = ch;
+    ch_route_pending[ch] = ch;
+  }
+  ch_route_dirty = 0;
+}
+
+// ---- 重建 line_owner[]: 每根线先归自己, 再被路由到该线的逻辑通道接管 ----
+// (同一根线被多个逻辑通道路由到属主机配置错误: 通道号大者接管, 其余不收发.)
+void ch_route_rebuild(void)
+{
+  uint8 ch, line;
+  for (line = 0; line < NUM_CHANNELS; line++)
+    line_owner[line] = line;
+  for (ch = 1; ch < NUM_CHANNELS; ch++)
+  {
+    line = ch_line[ch];
+    if (line != ch)
+      line_owner[line] = ch;
   }
 }
 
@@ -915,7 +1088,19 @@ uint8 build_req_frame(uint8 *b, uint8 ch)
   b[1] = FRAME_HDR_REQ1;
 
   force_poll = (c->poll_gap >= MAX_POLL_GAP) && !c->link_lost; /* 失联中不强制 FT_POLL: 维持发 ADC_CFG 短帧探测恢复 (FT_POLL 长帧小板复位后长度不匹配) */
-  if (!force_poll && (c->dirty_mask & (DIRTY_DIR | DIRTY_DATA | DIRTY_PULLUP)))
+  if (!force_poll && (c->dirty_mask & DIRTY_STATS_CLEAR))
+  {
+    /* STATS_CLEAR: 无 payload, 小板清 tx_err_count (重启清链路统计, channels_init 置位).
+       最高优先级: 须抢在首次 FT_POLL 之前送达, 否则小板旧累计值先回填 ch_tx_loss 污染
+       新会话丢包率. 应答 4B 固定长度 (无 payload): 旧小板未知 type 亦回 4B (build_response
+       兜底) -> ACK 清脏正常, 仅计数没清 (沿用旧值), 不死锁不须两侧同烧. */
+    b[2] = FT_STATS_CLEAR;
+    b[3] = 0; /* LEN */
+    p = 4;
+    /* 不清 dirty: 等 on_rsp_done 成功才清 (失败/失联重发, 失联路径保留本位) */
+    c->poll_gap++;
+  }
+  else if (!force_poll && (c->dirty_mask & (DIRTY_DIR | DIRTY_DATA | DIRTY_PULLUP)))
   {
     /* IO_SYNC: DIR + DATA + PULLUP (6B payload) */
     b[2] = FT_IO_SYNC;
@@ -949,7 +1134,7 @@ uint8 build_req_frame(uint8 *b, uint8 ch)
   }
   else if (!force_poll && (c->dirty_mask & DIRTY_PWM_DUTY))
   {
-    /* PWM_DUTY: 12 duty (pin 0-11), 固定 24B payload, 无 mask (含 WS2812 颜色 pin9/10/11) */
+    /* PWM_DUTY: 12 duty (pin 0-11), 固定 24B payload, 无 mask (含 WS2812 颜色, 槽位由小板解释) */
     b[2] = FT_PWM_DUTY;
     p = 4;
     for (i = 0; i < PINS_PER_CHANNEL; i++)
@@ -970,6 +1155,17 @@ uint8 build_req_frame(uint8 *b, uint8 ch)
     b[3] = 2;
     p = 6;
     /* 不清 (失败重发) */
+    c->poll_gap++;
+  }
+  else if (!force_poll && (c->dirty_mask & DIRTY_LED_CFG))
+  {
+    /* LED_CFG: 指示灯模式 (2B, 低字节有效, 与 ADC_CFG 同格式), 应答 4B 无 payload */
+    b[2] = FT_LED_CFG;
+    b[4] = 0x00;
+    b[5] = ch_led_mode[ch];
+    b[3] = 2;
+    p = 6;
+    /* 不清 dirty: 等 on_rsp_done 成功才清 */
     c->poll_gap++;
   }
   else
@@ -1006,7 +1202,7 @@ uint8 compute_rsp_total(uint8 type, uint8 ch)
     total += k + k; // k*2
     total += 2;     /* 末尾2字节 = 小板累计传输错误次数 (主机->小板丢包), parse_rsp 存入 ch_tx_loss[] */
   }
-  /* PWM_CFG/PWM_DUTY/ADC_CFG 应答无payload */
+  /* PWM_CFG/PWM_DUTY/ADC_CFG/STATS_CLEAR/LED_CFG 应答无payload (基长 4B) */
   return total;
 }
 
@@ -1777,39 +1973,38 @@ void uartx_clear_rx(uint8 uart_id)
   }
 }
 
-// 各硬件UART挂的逻辑通道 (P 顺序重排后通道不再按 UART 连续分组, 故用显式列表).
-// 末尾 0xFF 填充至 UART_MAX_CHS (UART1 最多4路). P0=本地不经任何UART, 不在此表.
-// UART1: P1,P2,P6,P10; UART2: P5,P7; UART3: P3,P9; UART4: P4,P8.
-#define UART_MAX_CHS 4
-code uint8 uart_ch_list[NUM_HW_UARTS][UART_MAX_CHS] = {
-    {1, 2, 6, 10},      // UART1 (4 路)
-    {5, 7, 0xFF, 0xFF}, // UART2 (2 路)
-    {3, 9, 0xFF, 0xFF}, // UART3 (2 路)
-    {4, 8, 0xFF, 0xFF}, // UART4 (2 路)
-};
-code uint8 uart_ch_cnt[NUM_HW_UARTS] = {4, 2, 2, 2};
+// 各硬件UART挂的物理线: UART1: P1,P2,P6,P10; UART2: P5,P7; UART3: P3,P9; UART4: P4,P8
+// (channel_mux 按线号给出 UART 与引脚复用组). 逻辑通道走哪根线由 ch_line[] 决定
+// (V1.8.0 路由表, 上电恒等), 故不再用固定的"每 UART 通道列表", pick_next_enabled 按
+// ch_line[] 现查.
 
-// ---- 选下一个使能的逻辑通道 (在某硬件UART挂的通道列表内轮转) ----
-// 返回通道号; 若本UART无使能通道, 返回 0xFF.
-// hint = 上次服务的通道号; 在 uart_ch_list 中找其位置, 从下一个起轮转 (round-robin).
-// hint 不在列表 (如初始 next_logical=0=P0 本地, 不属任何UART) -> 从列表第0项起.
+// ---- 选下一个可轮询的逻辑通道 (在使用某硬件UART各线的通道间轮转) ----
+// 返回通道号; 若本UART无可轮询通道, 返回 0xFF.
+// hint = 上次服务的通道号; 从其下一个起按通道号轮转 (round-robin).
+// hint=0 (初始) -> 从 P1 起. 可轮询条件: 已使能 + 是其所在线的占用者 (line_owner,
+// 被别的逻辑通道路由接管的线不再收发) + 该线未挂起 + 该线属本硬件UART.
 uint8 pick_next_enabled(uint8 uart_idx, uint8 hint)
 {
-  uint8 ch, k;
-  uint8 cnt = uart_ch_cnt[uart_idx];
-  uint8 start = 0;
-  for (k = 0; k < cnt; k++)
+  uint8 ch, k, line;
+  /* k = 1..NUM_CHANNELS: 依次考察 hint 之后的 10 个通道号, 最后一轮 (k=NUM_CHANNELS)
+     绕回 hint 自身. 本串口只有 hint 一个可轮询通道时必须能再选它 -- 循环若在
+     k<NUM_CHANNELS 结束则永远跳过 hint, 单通道串口发完一帧后再无轮询
+     (V1.8.0/V1.8.1 实机: 空坞 P4/P5 发包=1 后停摆, 攒不满失联判定). */
+  for (k = 1; k <= NUM_CHANNELS; k++)
   {
-    if (uart_ch_list[uart_idx][k] == hint)
-    {
-      start = (k + 1) % cnt; /* 跳过刚服务过的 hint, 从下一个起 */
-      break;
-    }
-  }
-  for (k = 0; k < cnt; k++)
-  {
-    ch = uart_ch_list[uart_idx][(start + k) % cnt];
-    if (channels[ch].enabled)
+    ch = (uint8)(hint + k);
+    if (ch >= NUM_CHANNELS)
+      ch -= NUM_CHANNELS;
+    if (ch == LOCAL_CH)
+      continue; /* P0 本地节点不经 UART */
+    line = ch_line[ch];
+    if (channels[ch].enabled && line_owner[line] == ch
+        && !(ch_suspend & (1u << line))
+        /* uart_idx = hw_uarts[] 下标 0..3 (0=UART1); channel_mux[].uart_id = 1..4
+           (见上表), 须 +1 再比较. V1.8.0 直接比较二者: 0 号状态机选不出通道,
+           1..3 号状态机选中 UART1 的通道却等自己串口的完成事件, 事务无法完成
+           -> 实际没有任何通道被轮询. */
+        && channel_mux[line].uart_id == (uint8)(uart_idx + 1))
       return ch;
   }
   return 0xFF;
@@ -1819,6 +2014,7 @@ uint8 pick_next_enabled(uint8 uart_idx, uint8 hint)
 void uart_start_channel(uint8 uart_idx)
 {
   struct HwUart *u = &hw_uarts[uart_idx];
+  uint8 line;
   uint8 ch = pick_next_enabled(uart_idx, u->next_logical);
   if (ch == 0xFF)
   {
@@ -1828,14 +2024,16 @@ void uart_start_channel(uint8 uart_idx)
     return;
   }
   u->cur_logical = ch;
+  line = ch_line[ch]; /* 本事务使用的物理线 (发起时定下, 收尾沿用同一根) */
   /* 发包总量 +1 (保 bit31 断链标志): bits0-30 累计本通道主控发出的请求帧数 */
   ch_tx_total[ch] = (ch_tx_total[ch] & 0x80000000UL) | (((ch_tx_total[ch] & 0x7FFFFFFFUL) + 1UL) & 0x7FFFFFFFUL);
   /* next_logical = 刚服务的通道号, 供 pick_next_enabled 下次从其后一个起轮转 */
   u->next_logical = ch;
-  /* 切引脚复用 */
-  uartx_channel(channel_mux[ch].uart_id, channel_mux[ch].mux_group);
+  /* 切引脚复用 (按该逻辑通道当前使用的物理线; 换线不会发生在本通道有帧在途时,
+     见 ch_route_task) */
+  uartx_channel(channel_mux[line].uart_id, channel_mux[line].mux_group);
   /* 该复用组 RX 准双向口(不开4K上拉) / TX 高阻不上拉 (idle态), 确保单线总线空闲为高 */
-  uartx_pins_idle(channel_mux[ch].uart_id, channel_mux[ch].mux_group);
+  uartx_pins_idle(channel_mux[line].uart_id, channel_mux[line].mux_group);
   /* 组帧 */
   u->tx_len = build_req_frame(tx_bufs[uart_idx], ch);
   /* 发送时即预定应答总长 (小板应答 TYPE==请求 TYPE; POLL 的 ADC 个数在 POLL 触发时已同步,
@@ -1847,10 +2045,10 @@ void uart_start_channel(uint8 uart_idx)
   if (u->rx_total > RSP_MAX)
     u->rx_total = RSP_MAX;
   /* 单线半双工: 发送前把 TX 切推挽强驱动 (锁存器=1, 推挽默认输出高=idle) */
-  uartx_tx_pushpull(channel_mux[ch].uart_id, channel_mux[ch].mux_group);
+  uartx_tx_pushpull(channel_mux[line].uart_id, channel_mux[line].mux_group);
   /* 启动DMA发送 (4路可同时, 各自独立硬件). RX DMA 仅在 on_tx_done (发送完成后) 武装,
      发送期间不武装, 故单线回环的 TX 回声不会被 DMA 捕获 (保持DMA发送期间CPU空闲). */
-  uartx_send_dma(channel_mux[ch].uart_id, tx_bufs[uart_idx], u->tx_len);
+  uartx_send_dma(channel_mux[line].uart_id, tx_bufs[uart_idx], u->tx_len);
   u->state = USTATE_TX_WAIT;
 }
 
@@ -1858,8 +2056,9 @@ void schedule_next_channel(uint8 uart_idx)
 {
   struct HwUart *u = &hw_uarts[uart_idx];
   /* 停 DMA 接收: 应答已收齐/超时, 不再接收. 丢弃可能迟到的 DMA-done (超时后 DMA 已停,
-     再到的完成事件无意义, 防止污染下一通道). */
-  uartx_receive_dma_stop(channel_mux[u->cur_logical].uart_id);
+     再到的完成事件无意义, 防止污染下一通道). 按该事务发起时的线停 (ch_line 在本通道
+     有帧在途期间不变, 见 ch_route_task). */
+  uartx_receive_dma_stop(channel_mux[ch_line[u->cur_logical]].uart_id);
   u->events &= ~UEVT_RX_DONE;
   u->state = USTATE_IDLE;
   u->gap_pending = 1;
@@ -1872,16 +2071,29 @@ void on_tx_done(uint8 uart_idx)
   u->events &= ~UEVT_RX_DONE;
   u->rx_wait_start_us = system_us; /* 记2ms超时起点 */
   u->state = USTATE_RX_WAIT;
-  uartx_clear_rx(channel_mux[u->cur_logical].uart_id);
-  uartx_tx_highz(channel_mux[u->cur_logical].uart_id, channel_mux[u->cur_logical].mux_group); /* TX切高阻 */
+  uartx_clear_rx(channel_mux[ch_line[u->cur_logical]].uart_id);
+  uartx_tx_highz(channel_mux[ch_line[u->cur_logical]].uart_id, channel_mux[ch_line[u->cur_logical]].mux_group); /* TX切高阻 */
   /* 武装 DMA 接收: uartx_receive_dma 内部清 FIFO (冲掉单线 TX 回声残字节) + 开 DMA-done 中断,
      按发送时预定的 rx_total 武装; 收齐即触发 interrupt 51/53/55/57 -> UEVT_RX_DONE. */
-  uartx_receive_dma(channel_mux[u->cur_logical].uart_id, rx_bufs[uart_idx], u->rx_total);
+  uartx_receive_dma(channel_mux[ch_line[u->cur_logical]].uart_id, rx_bufs[uart_idx], u->rx_total);
 }
 
 void on_rsp_done(uint8 uart_idx)
 {
   struct HwUart *u = &hw_uarts[uart_idx];
+  /* 幽灵应答过滤 (多热端换接: 工具头触点与停靠坞触点短暂同时接触): 换接期间小板的应答
+     会同时出现在两条 UART 线的 RX, 本 UART 的 RX DMA 可能捕获到别的线请求触发的应答.
+     应答帧 [A5, TYPE, STATUS, ...] 的 TYPE 必须等于本线刚发的请求 TYPE (tx_buf[2]);
+     小板 CRC 错也回显请求 TYPE, 故不等必是幽灵 -> 丢弃不计 miss_count (不是本线的
+     小板失联), 计 rx_loss 噪声, 直接调下一通道. 若不查: 幽灵帧清 dirty -> 实际命令
+     没送达小板 ("设了没生效"); 或污染 ADC 影子 (错误通道温度). */
+  if (rx_bufs[uart_idx][1] != tx_bufs[uart_idx][2])
+  {
+    if (ch_rx_loss[u->cur_logical] != 0xFFFF)
+      ch_rx_loss[u->cur_logical]++;
+    schedule_next_channel(uart_idx);
+    return;
+  }
   if (parse_rsp(rx_bufs[uart_idx], u->rx_total, u->cur_logical))
   {
     struct Channel *c = &channels[u->cur_logical];
@@ -1893,9 +2105,9 @@ void on_rsp_done(uint8 uart_idx)
        但小板仍=on, Klipper 重复 SET_PIN 0 因无变化不触发重发 -> LED 关不掉". */
     if (c->link_lost)
     {
-      /* 失联恢复: 强制全量重同步 (DIR/DATA/PULLUP/PWM/ADC). 无 per-pin dirty,
-         PWM_CFG/DUTY 帧固定 8 脚 (~22B), 无溢出风险. */
-      c->dirty_mask |= DIRTY_DIR | DIRTY_DATA | DIRTY_PULLUP | DIRTY_PWM_CFG | DIRTY_PWM_DUTY | DIRTY_ADC_EN;
+      /* 失联恢复: 强制全量重同步 (DIR/DATA/PULLUP/PWM/ADC/LED). 无 per-pin dirty,
+         PWM_CFG/DUTY 帧固定 8 脚 (~22B), 无溢出风险. LED 模式同理: 小板可能断电复位过. */
+      c->dirty_mask |= DIRTY_DIR | DIRTY_DATA | DIRTY_PULLUP | DIRTY_PWM_CFG | DIRTY_PWM_DUTY | DIRTY_ADC_EN | DIRTY_LED_CFG;
     }
     c->link_lost = 0;
     /* 链路恢复: 同步清 ch_tx_total bit31 断链镜像 */
@@ -1916,6 +2128,14 @@ void on_rsp_done(uint8 uart_idx)
       c->dirty_mask &= ~DIRTY_PWM_DUTY;
     else if (type == FT_ADC_CFG)
       c->dirty_mask &= ~DIRTY_ADC_EN;
+    else if (type == FT_LED_CFG)
+      c->dirty_mask &= ~DIRTY_LED_CFG;
+    else if (type == FT_STATS_CLEAR)
+    {
+      c->dirty_mask &= ~DIRTY_STATS_CLEAR;
+      /* 防 force_poll 抢先发过 FT_POLL 带回旧快照: 清掉, 下轮 POLL 回小板清零后的值 */
+      ch_tx_loss[u->cur_logical] = 0;
+    }
   }
   else
   {
@@ -1938,14 +2158,15 @@ void on_rsp_timeout(uint8 uart_idx)
     c->link_lost = 1;
     /* 同步置 ch_tx_total bit31 断链镜像 (与 STATUS_LINK_LOST 同源) */
     ch_tx_total[u->cur_logical] |= 0x80000000UL;
-    c->regs[REG_INPUT] = 0;
+    /* V1.8.0: 不再清 REG_INPUT 影子. 每个寄存器块只属于一块小板 (逻辑通道路由表),
+       失联期间保留末次值供主机沿用; 是否可信由 STATUS bit0 表达. */
     /* 失联放弃重发原帧, 改标 DIRTY_ADC_EN 让 build_req_frame 发 ADC_CFG (固定 4 字节短应答) 探测恢复.
        绝不能清 dirty=0 发 FT_POLL: FT_POLL 应答长度按 master 的 REG_ADC_EN 影子算 (8+2k 字节),
        而小板断电复位后 adc_en=0 只回 8 字节, DMA 收不满 rx_total 永远 timeout -> link_lost 无法清除
        ("断连重连温度不恢复, 需设目标才行" 根因: 设目标->DIRTY_DATA->IO_SYNC 短帧恰好绕过此死锁能恢复).
        ADC_CFG 应答长度固定不依赖 adc_en, 复位后小板也能应答; 恢复后 on_rsp_done 检测 link_lost
        标全量 dirty 重同步 (含 DIRTY_ADC_EN 重配小板 adc_en, 之后 FT_POLL 长度恢复匹配). */
-    c->dirty_mask = DIRTY_ADC_EN;
+    c->dirty_mask = DIRTY_ADC_EN | (c->dirty_mask & DIRTY_STATS_CLEAR); /* 保留重启清统计 pending: 失联放弃其他重发, 但小板回来后仍须清 (旧累计值跨失联残留); STATS_CLEAR 4B 短帧本身可作探活帧 */
   }
   schedule_next_channel(uart_idx);
 }
@@ -2008,6 +2229,12 @@ void uart_start_all(void)
 // ---- SPI链路掉线看门狗 ----
 // 长时间无SPI事务(主机失联) -> 所有通道DATA清零(加热器关断) + 标脏转发.
 // 保护MCU<->STC32G链路掉线场景 (主机侧看门狗/ADC范围检查保护不到这层).
+// V1.4.2: 置脏改为无条件 (原仅影子!=0才标脏) -- 主机死在"末次 OFF 帧丢失"态时
+// (影子已 0 而小板 bit=1, 正是 klippy(63)(66).log T4 热失控的卡死态), 原 !=0 门
+// 把清零转发同样吞掉, 唯一剩保是小板 300°C 超温联锁. 现每 2s 对全部已用通道重推
+// DATA=0 (含失联通道: FT_IO_SYNC 应答固定 6B 不依赖 adc_en, 可兼作探活帧, 恢复
+// 即送达; 后续 DIRTY_ADC_EN 探活流程不受影响). 正常运行时主机心跳 1s 刷新
+// last_spi_us, 本看门狗不触发, 无额外流量.
 #define SPI_WATCHDOG_US 2000000 // 2s 无SPI事务视为链路掉线
 void spi_watchdog_check(void)
 {
@@ -2026,8 +2253,9 @@ void spi_watchdog_check(void)
       if (channels[ch].regs[REG_DATA] != 0)
       {
         channels[ch].regs[REG_DATA] = 0;       // 关断所有输出
-        channels[ch].dirty_mask |= DIRTY_DATA; // 标脏, 下次转发带给小板
       }
+      // V1.4.2: 无条件标脏 -- 影子==0 但小板仍卡 1 的丢帧态也强制重推清零
+      channels[ch].dirty_mask |= DIRTY_DATA;
     }
     last_spi_us = now; // 避免反复触发
   }
@@ -2053,6 +2281,99 @@ void spi_xact_timeout_check(void)
   {
     spi_xact_phase = 0;
   }
+}
+
+// ---- 逻辑通道路由应用 (REG_DIAG_CH_ROUTE 0x29, 多热端工具切换用) ----
+// SPI ISR 只写 ch_route_pending[] + ch_route_dirty (ISR 内不动调度/引脚复用, 时序脆弱);
+// 本任务在主循环里逐通道应用.
+//  - 该通道正有帧在途 (某硬件 UART 非空闲且 cur_logical 为它): 本轮跳过, 等事务结束.
+//    事务收尾 (schedule_next_channel/on_tx_done 停 DMA/切脚) 按发起时的线进行, 换线
+//    不能插在中间.
+//  - 换线生效: 重建 line_owner; 新线上的小板状态未知 (换接途中可能掉电复位, 也可能
+//    保持供电), 一律按失联处理: 标 link_lost + 断链镜像, dirty 只留 ADC_CFG 短帧探活
+//    (同 on_rsp_timeout 路径, 规避 FT_POLL 应答长度依赖 adc_en 的问题), 首次成功应答走
+//    on_rsp_done 失联恢复路径全量重同步. 这样 STATUS 在真正收到小板应答前一直报失联
+//    (主机不会把换线前的链路状态当成换线后的).
+//  - REG_INPUT / F0 影子保留末次值: 寄存器块只属于本逻辑通道的小板 (V1.8.0), 主机在
+//    STATUS 报失联期间沿用末次值, 不再读到清零产生的全 0 / raw=0.
+void ch_route_task(void)
+{
+  uint8 ch, line, i;
+  if (!ch_route_dirty)
+    return;
+  for (ch = 1; ch < NUM_CHANNELS; ch++)
+  {
+    if (!(ch_route_dirty & (uint16)(1u << ch)))
+      continue;
+    for (i = 0; i < NUM_HW_UARTS; i++)
+    {
+      if (hw_uarts[i].state != USTATE_IDLE && hw_uarts[i].cur_logical == ch)
+        break; /* 有帧在途: 下一轮再换线 */
+    }
+    if (i < NUM_HW_UARTS)
+      continue;
+    line = ch_route_pending[ch];
+    EA = 0;
+    ch_route_dirty &= (uint16)~(1u << ch);
+    EA = 1;
+    if (line == ch_line[ch])
+      continue;
+    ch_line[ch] = line;
+    ch_route_rebuild();
+    channels[ch].link_lost = 1;
+    channels[ch].miss_count = LINK_LOST_THRES;
+    ch_tx_total[ch] |= 0x80000000UL;
+    channels[ch].dirty_mask = DIRTY_ADC_EN | (channels[ch].dirty_mask & DIRTY_STATS_CLEAR);
+  }
+}
+
+// ---- 通道挂起掩码应用 (REG_DIAG_CH_SUSPEND 0x27, 多热端工具切换用) ----
+// SPI ISR 只写 ch_suspend_pending + ch_suspend_written (ISR 内不动调度/通道状态,
+// 时序脆弱); 本任务在主循环里原子取走新掩码, 与已生效的 ch_suspend 求差分逐位应用.
+// 掩码位按物理线号 (V1.8.0): 位 line 作用于当时使用该线的逻辑通道 line_owner[line]
+// (逻辑通道路由到公共线后, 挂起公共线即静默该逻辑通道).
+//  - 新挂起 (0->1): 立即置失联 + miss_count 饱和 + 断链镜像. pick_next_enabled 已跳过
+//    该线, 此状态实际不会再被轮询; 置失联是为了 STATUS 如实上报 (主机读到 link_lost
+//    知道挂起生效). 影子 (REG_INPUT / F0) 保留末次值不清零 (V1.8.0; V1.7.1 曾在此清
+//    非 PWM 脚 F0, 兜底公共通道寄存器块被多个逻辑通道先后共用时的"跨占用者陈值"
+//    -- 2026-11-25 实机 "公共端恒显 148.9°C". 路由表之后寄存器块与小板一一对应,
+//    该问题按构造不再发生, 故取消清零以免换接期间读数跳 0).
+//  - 恢复 (1->0): miss_count 清零 + 置 DIRTY_ADC_EN 发 ADC_CFG 短帧 (4B 固定应答)
+//    探活, 与 on_rsp_timeout 失联恢复同机制: 小板换接触点断电复位后 adc_en=0,
+//    长 FT_POLL 应答长度不匹配会死锁, ADC_CFG 短帧必能应答; 应答成功走 on_rsp_done
+//    失联恢复路径全量重同步 (小板复位后寄存器全丢, 必须整表重推).
+//    link_lost 保持 1, 由首次成功应答自然清除.
+// 原子性: pending 是 uint16 (bit10=P10), 8051 16-bit 读非原子, 取走须 EA=0.
+void ch_suspend_task(void)
+{
+  uint16 pending;
+  uint8 line, ch;
+  if (!ch_suspend_written)
+    return;
+  EA = 0;
+  pending = ch_suspend_pending & 0x07FEu; /* bit0=P0 本地屏蔽 (不经UART) */
+  ch_suspend_written = 0;
+  EA = 1;
+  for (line = 1; line < NUM_CHANNELS; line++)
+  {
+    uint16 bitv = 1u << line;
+    ch = line_owner[line];
+    if ((ch_suspend & bitv) == 0 && (pending & bitv))
+    {
+      /* 0->1 挂起: 立即标失联 (STATUS 如实上报), 影子保留末次值 */
+      channels[ch].link_lost = 1;
+      channels[ch].miss_count = LINK_LOST_THRES;
+      ch_tx_total[ch] |= 0x80000000UL;
+    }
+    else if ((ch_suspend & bitv) && (pending & bitv) == 0)
+    {
+      /* 1->0 恢复: ADC_CFG 短帧探活 -> 成功应答走失联恢复全量重同步 */
+      channels[ch].miss_count = 0;
+      channels[ch].dirty_mask |= DIRTY_ADC_EN;
+      /* link_lost 故意保持 1: 首次成功应答时 on_rsp_done 置全量 dirty 并清零 */
+    }
+  }
+  ch_suspend = pending;
 }
 
 //========================================================================
@@ -2260,6 +2581,16 @@ void SPI_Init(void)
 //   返回:             [dummy, dummy, STATUS, DATA_H, DATA_L, x]
 //   主机解码:         STATUS=resp[2], value=(resp[3]<<8)|resp[4]
 //
+// 双 16-bit 读 (7字节, V1.2): [CH, REG1|0x80, REG2, 0,0,0]
+//   返回:                       [dummy, 0x00, STATUS, V1H, V1L, V2H, V2L]
+//   主机解码:                   STATUS=resp[2], v1=(resp[3]<<8)|resp[4], v2=(resp[5]<<8)|resp[6]
+//   判别: 旧协议 byte2 恒 0 (哑元), 非 0 即第二寄存器地址 REG2 -> 帧 7 字节.
+//   用途: 读 ADC (F0[n]) 时捎带 REG_INPUT, 一次事务回两个 16 位值 (省一次批量读).
+//   REG2 仅影子表寄存器 (< REG_TABLE_SIZE) 有效, 表外/诊断 reg 返 0.
+//   resp[1] 固件硬编码 0x00, 主机用作错位检测 (旧 16-bit 读用 resp[5] filler).
+//   兼容: 旧主机 byte2 全 0 走原 6 字节路径不受影响; 新主机双读须与新固件同烧
+//   (旧固件把 REG2 当哑元回 6 字节应答 -> 字节流错位, 同 32-bit bit6 的版本同步约束).
+//
 // 32-bit 写 (6字节): [CH, 0x40|REG&0x3F,      D0H, D0L, D1H, D1L]
 // 32-bit 读 (8字节): [CH, 0xC0|REG,           0,0,0,0,0,0]
 //   返回:             [dummy, dummy, STATUS, D0H, D0L, D1H, D1L, filler]
@@ -2409,25 +2740,57 @@ void SPI_ISR(void) interrupt 9 using 3 /* STC8H SPI_VECTOR = 9; using 3: bank3 �
     }
     else
     {
-      /* 16-bit 读: resp_value = regs[reg_type] / boot_sync_flag / 0.
+      /* 16-bit 读: resp_value = regs[reg_type] / boot_sync_flag / 挂起掩码 / 0.
          链路统计 (0x25/0x26) 仅 32-bit 读有效 (16-bit 读返 0, 同 MAXLOOP_LO/LOOPCNT_LO). */
       if (spi_xact_ch < NUM_CHANNELS && spi_xact_reg_type < REG_TABLE_SIZE)
         spi_xact_resp_value = spi_isr_c->regs[spi_xact_reg_type];
       else if (spi_xact_reg_type == REG_DIAG_BOOT_FLAG)
         spi_xact_resp_value = boot_sync_flag;
+      else if (spi_xact_reg_type == REG_DIAG_CH_SUSPEND)
+        spi_xact_resp_value = ch_suspend_pending & 0x07FEu; /* 读待应用掩码 (bit0=P0屏蔽) */
+      else if (spi_xact_reg_type == REG_DIAG_CH_ROUTE)
+        spi_xact_resp_value = (spi_isr_c != NULL) ? ch_line[spi_xact_ch] : 0; /* 读已生效的物理线号 */
+      else if (spi_xact_reg_type == REG_DIAG_LED_MODE)
+        spi_xact_resp_value = (spi_isr_c != NULL) ? ch_led_mode[spi_xact_ch] : 0; /* 读指示灯模式 */
       else
         spi_xact_resp_value = 0;
       /* 预分解 MISO 字节 (同 32-bit 读, 提前移位省重装窗口运算) */
       v0h = (spi_xact_resp_value >> 8) & 0xFF;
       v0l = spi_xact_resp_value & 0xFF;
-      /* 6 字节: byte2(STATUS 已装) -> byte3=DATA_H, byte4=DATA_L, byte5=filler */
+      /* byte2 = 双读判别字节: 旧协议恒 0 (哑元); 非 0 = REG2 (双 16-bit 读第二寄存器).
+         MISO 前 3 字节两路径完全一致 (byte3=V1H=regs[REG1]>>8, REG1 即 reg_type),
+         故判别前后装载不冲突. */
       WAIT_BYTE();
-      SPDAT = v0h; /* byte3 = DATA_H */
-      WAIT_BYTE();
-      SPDAT = v0l; /* byte4 = DATA_L */
-      WAIT_BYTE();
-      SPDAT = 0x00; /* byte5 = filler */
-      WAIT_BYTE();  /* byte5 收完, 6 字节事务结束 */
+      rx = SPDAT;          /* byte2: 0=旧 16-bit 读; 非 0 = REG2 */
+      SPDAT = v0h;         /* byte3 = V1H / DATA_H (两路径同值) */
+      if (rx != 0)
+      {
+        /* 双 16-bit 读 (7 字节): [CH, REG1|0x80, REG2, 0,0,0] ->
+           [x, 0x00, STATUS, V1H, V1L, V2H, V2L]. REG2 仅影子表寄存器有效
+           (< REG_TABLE_SIZE), 表外/诊断 reg 返 0 (主机错位检测靠 resp[1] 恒 0). */
+        if (spi_xact_ch < NUM_CHANNELS && rx < REG_TABLE_SIZE)
+          spi_xact_resp_value1 = spi_isr_c->regs[rx]; /* V2 = regs[REG2] */
+        else
+          spi_xact_resp_value1 = 0;
+        v1h = (spi_xact_resp_value1 >> 8) & 0xFF;
+        v1l = spi_xact_resp_value1 & 0xFF;
+        WAIT_BYTE();
+        SPDAT = v0l; /* byte4 = V1L */
+        WAIT_BYTE();
+        SPDAT = v1h; /* byte5 = V2H */
+        WAIT_BYTE();
+        SPDAT = v1l; /* byte6 = V2L */
+        WAIT_BYTE(); /* byte6 收完, 7 字节事务结束 */
+      }
+      else
+      {
+        /* 旧 16-bit 读 (6 字节): byte2..5 = 0,0,0,0 */
+        WAIT_BYTE();
+        SPDAT = v0l; /* byte4 = DATA_L */
+        WAIT_BYTE();
+        SPDAT = 0x00; /* byte5 = filler */
+        WAIT_BYTE();  /* byte5 收完, 6 字节事务结束 */
+      }
     }
   }
   else
@@ -2451,8 +2814,10 @@ void SPI_ISR(void) interrupt 9 using 3 /* STC8H SPI_VECTOR = 9; using 3: bank3 �
       WAIT_BYTE_LAST();
       rx = SPDAT;
       spi_xact_dat1_l = rx; /* byte5 = D1L (末字节, LAST 保 apply 不被 SS 拉高误跳) */
-      /* apply_write_32: 仅 F0+n 有效, D0->F0[n] D1->F1[n] (period/duty / RGB) */
-      if (spi_xact_ch < NUM_CHANNELS && spi_xact_reg_type >= REG_PIN_F0_BASE && spi_xact_reg_type < REG_PIN_F0_BASE + PINS_PER_CHANNEL)
+      /* apply_write_32: 仅 F0+n 有效, D0->F0[n] D1->F1[n] (period/duty / RGB).
+         守卫用 spi_isr_c!=NULL (本事务 CH 合法): 非法 CH 时 spi_xact_ch 是上一事务
+         陈旧值, 判它会误经 NULL 指针写低地址内存. */
+      if (spi_isr_c != NULL && spi_xact_reg_type >= REG_PIN_F0_BASE && spi_xact_reg_type < REG_PIN_F0_BASE + PINS_PER_CHANNEL)
       {
         spi_isr_value = (spi_xact_dat_h << 8) | spi_xact_dat_l; /* v0 = F0[n] */
         spi_isr_c->enabled = 1;
@@ -2491,19 +2856,77 @@ void SPI_ISR(void) interrupt 9 using 3 /* STC8H SPI_VECTOR = 9; using 3: bank3 �
         boot_sync_flag = (spi_xact_dat_h << 8) | spi_xact_dat_l;
         goto spi_done;
       }
-      /* apply_write: regs[reg_type] 存值 + 置脏 + enabled (只改缓存不发UART) */
-      if (spi_xact_ch < NUM_CHANNELS)
+      /* 主机设置通道挂起掩码 (通道无关全局, 不置 enabled): ISR 只暂存 pending+标志,
+         变迁逻辑 (挂起标失联/恢复探活) 留给主循环 ch_suspend_task (ISR 时序脆弱).
+         bit0=P0 本地节点不经 UART, 写入屏蔽. EA 已=0, volatile 写原子. */
+      if (spi_xact_reg_type == REG_DIAG_CH_SUSPEND)
+      {
+        ch_suspend_pending = ((spi_xact_dat_h << 8) | spi_xact_dat_l) & 0x07FEu;
+        ch_suspend_written = 1;
+        goto spi_done;
+      }
+      /* 主机设置小板指示灯模式 (REG_DIAG_LED_MODE 0x2A, 每通道, V1.9.0): DATA 低字节 = 模式号.
+         ISR 只存值 + 置 DIRTY_LED_CFG, 由 build_req_frame 懒转发, ACK 才清脏. P0 本地节点无
+         小板, 忽略. 不置 enabled (诊断写, 同 0x29). */
+      if (spi_xact_reg_type == REG_DIAG_LED_MODE)
+      {
+        if (spi_isr_c != NULL && spi_xact_ch != LOCAL_CH)
+        {
+          ch_led_mode[spi_xact_ch] = spi_xact_dat_l;
+          spi_isr_c->dirty_mask |= DIRTY_LED_CFG;
+        }
+        goto spi_done;
+      }
+      /* 主机设置逻辑通道路由 (REG_DIAG_CH_ROUTE 0x29, 每通道): DATA = 该逻辑通道改用的
+         物理线号 (1..10), 越界/P0 忽略. ISR 只暂存 pending+脏位, 不动 ch_line/line_owner
+         (该通道可能正有帧在途), 应用留给主循环 ch_route_task. 不置 enabled (诊断写). */
+      if (spi_xact_reg_type == REG_DIAG_CH_ROUTE)
+      {
+        if (spi_isr_c != NULL && spi_xact_ch != LOCAL_CH)
+        {
+          spi_isr_value = (spi_xact_dat_h << 8) | spi_xact_dat_l;
+          if (spi_isr_value < NUM_CHANNELS && spi_isr_value != LOCAL_CH)
+          {
+            ch_route_pending[spi_xact_ch] = (uint8)spi_isr_value;
+            ch_route_dirty |= (uint16)(1u << spi_xact_ch);
+          }
+        }
+        goto spi_done;
+      }
+      /* 主机运行期清链路统计 (STC_IO_STATS CLEAR=1, V1.4.1): 写 0x28 (值忽略) 清该通道三计数;
+         远端通道置 DIRTY_STATS_CLEAR 复用重启清逻辑发 FT_STATS_CLEAR 清小板 tx_err_count.
+         bit31 断链镜像按当前 link_lost 重置 (清计数不清失联状态). 不置 enabled (诊断写,
+         不唤醒未使用通道轮询). P0 本地无 UART/小板, 只清计数 (恒 0, 无害).
+         判 spi_isr_c 而非 spi_xact_ch: 非法 CH 事务里 spi_xact_ch 是上一事务的陈旧值
+         (byte0 非法分支不更新), spi_isr_c==NULL 恰好只在本事务 CH 合用时非空. */
+      if (spi_xact_reg_type == REG_DIAG_STATS_CLEAR && spi_isr_c != NULL)
+      {
+        ch_tx_total[spi_xact_ch] = spi_isr_c->link_lost ? 0x80000000UL : 0;
+        ch_tx_loss[spi_xact_ch] = 0;
+        ch_rx_loss[spi_xact_ch] = 0;
+        if (spi_xact_ch != LOCAL_CH)
+          spi_isr_c->dirty_mask |= DIRTY_STATS_CLEAR;
+        goto spi_done;
+      }
+      /* apply_write: regs[reg_type] 存值 + 置脏 + enabled (只改缓存不发UART).
+         守卫用 spi_isr_c!=NULL (本事务 CH 合法, 同 apply_write_32). enabled 仅对表内
+         reg_type 置位 (V1.4.1): 表外/未定义 reg 的写不再使能通道 -- 否则主机向旧固件
+         不认识的新诊断寄存器写 (如 STC_IO_STATS CLEAR=1 的 0x28) 会把空通道挂上轮询
+         (2ms/轮超时 + rx_loss 噪声), 错位流的垃圾 REG 字节同理. */
+      if (spi_isr_c != NULL)
       {
         spi_isr_value = (spi_xact_dat_h << 8) | spi_xact_dat_l;
-        spi_isr_c->enabled = 1;
+        if (spi_xact_reg_type < REG_TABLE_SIZE)
+          spi_isr_c->enabled = 1;
         if (spi_xact_reg_type < REG_TABLE_SIZE && reg_dirty_lut[spi_xact_reg_type])
         {
           if (spi_xact_reg_type < REG_PIN_F0_BASE)
           {
             if (spi_xact_ch == LOCAL_CH)
-              spi_isr_value &= LOCAL_PIN_MASK;
-            else
-              spi_isr_value &= 0x0FFF;
+              spi_isr_value &= LOCAL_PIN_MASK; /* P0 仅 4 路风扇脚 */
+            else if (spi_xact_reg_type == REG_PWM_EN || spi_xact_reg_type == REG_ADC_EN)
+              spi_isr_value &= 0x0FFF; /* PWM/ADC 仅前 12 脚 (有 F0/F1 数据槽位) */
+            /* DIR/DATA/PULLUP: 16 位全有效 (bit12-15 纯 IO, V1.3.0), 不再掩码 */
           }
           if (spi_isr_c->regs[spi_xact_reg_type] != spi_isr_value)
           {
@@ -2512,6 +2935,21 @@ void SPI_ISR(void) interrupt 9 using 3 /* STC8H SPI_VECTOR = 9; using 3: bank3 �
               local_dirty_mask |= reg_dirty_lut[spi_xact_reg_type];
             else
               spi_isr_c->dirty_mask |= reg_dirty_lut[spi_xact_reg_type];
+          }
+          else if (spi_xact_reg_type == REG_DATA)
+          {
+            /* V1.4.2 (2026-11-19, klippy(63)(66).log T4 三次 150->300°C 热失控定因):
+               同值 DATA 写不再被吞. 原同值抑制为省流优化, 但主机写无回执, 且主机侧
+               自愈机制 (V1.6.6 state_repush 幂等重推 / V1.6.8 看门狗 OFF 心跳) 全是
+               同值帧 -- 末次 OFF 帧丢失 (SPI 单向下发丢 / UART 幽灵 ACK 清脏) 后影子
+               已 0, 一切"重发 OFF"在这里变成无变化空操作 = 小板永久恒 ON. 现无条件
+               置 DIRTY_DATA: 懒转发 + ACK 重试 + 失联全量重同步保证送达, 任意丢帧
+               <=2s (主机重推周期) 收敛. 开销: 每重推周期每通道多一帧 FT_IO_SYNC, 可忽略.
+               DIR/PULLUP/PWM/ADC 维持同值抑制 (无安全联动的普通丢失可等下一个真实变化). */
+            if (spi_xact_ch == LOCAL_CH)
+              local_dirty_mask |= DIRTY_DATA; /* 本地节点: 幂等重刷 P0 输出寄存器, 无害 */
+            else
+              spi_isr_c->dirty_mask |= DIRTY_DATA;
           }
         }
       }
@@ -2619,6 +3057,14 @@ void main(void)
 
     // 4路UART状态机推进 (消费中断标记, 推进轮询)
     uart_poll_task();
+
+    // 逻辑通道路由应用 (REG 0x29 写入后: 该通道无帧在途时换线, 保守标失联 + 探活重同步).
+    // 须先于 ch_suspend_task: 主机"换线 -> 恢复该线"两帧相邻, 先换线则随后的恢复正好
+    // 作用于换线后的占用者.
+    ch_route_task();
+
+    // 通道挂起掩码应用 (REG 0x27 写入后: 挂起标失联 / 恢复探活重同步)
+    ch_suspend_task();
 
     // SPI链路掉线看门狗 (主机失联 -> DATA清零)
     spi_watchdog_check();

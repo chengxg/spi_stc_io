@@ -13,11 +13,23 @@
  *   - 超温 / 热敏断线: heater_thermal_tick 用 NTC 10ms 慢平均判定 (与 1ms 快平均
  *     解耦, 抗 PWM 耦合尖峰), 触发即锁存 HEATER_FORCED_OFF 强制关断加热棒;
  *   - 链路掉线: 超时收不到主控有效帧即强制关断加热棒 (主循环看门狗兜底);
- *   - 1 颗 WS2812 (数据线 P3.7, 颜色集中 PIN_9 虚拟槽), 由主控 PWM_EN bit9 触发.
+ *   - 1 颗 WS2812 (数据线 P3.7, 颜色集中 PIN_9 虚拟槽), 由主控 PWM_EN bit9 触发; 超温/断线
+ *     强制关断加热棒时小板自行闪红灯 (不依赖主机), 见 ws2812_alarm_tick.
  *
  * 硬件/编译: STC8H1K08T/STC8H1K17T @ 24MHz (STC-ISP 烧录 IRC=24MHz), Keil C51;
  *   依赖 lib/delay.h, lib/rgb.h.
  *
+ * @version V1.3.0  2026-12-17  (同步自 V2 喷头板通用逻辑) ① WS2812 报警: 超温/热敏断线
+ *                              强制关断加热棒时小板自行闪红灯 (0.5s 亮/灭), 覆盖主机颜色,
+ *                              解除后恢复 (ws2812_alarm_tick). ② 工作指示灯 (P1.4) 正常态
+ *                              模式可由主机配置: 新帧 FT_LED_CFG (0x07) BLINK/ON/SLOW/OFF,
+ *                              断联快闪不受影响 (100ms 节拍 + 模式表).
+ * @version V1.2.0  2026-12-17  加热棒超温联锁阈值 300C/280C -> 290C/270C (ADC 90/120 ->
+ *                              105/135, 迟滞 20C 不变): 主机路径失效时本联锁是唯一防线,
+ *                              原 300C 与主机 max_temp 量程同值动作太晚. 290C 仍高于常见
+ *                              打印温度, 日后用 >270C 高温耗材须回调.
+ * @version V1.1.0  2026-09-10  FT_STATS_CLEAR (0x06): 主控重启清 tx_err_count (链路统计
+ *                              随主控固件重启重新计; 配套主控固件 V1.4.0)
  * @version V1.0.0  2026-08-16  实现 SPI 转 10 路串口总线的非实时 IO 扩展
  *
  * Copyright (C) 2026  b站-仁泉之子
@@ -43,13 +55,14 @@
 //   P3.0 P3.1 = UART1 下载/调试, 不参与 IO
 //   P1.0 P1.1 = UART2 通信, 不参与 IO
 //   P3.7 = WS2812 数据线 (rgb 库 bit-bang, 不参与 IO)
-//   P1.4 = 工作闪烁指示 (高电平亮; led_init 推挽 0.5s 翻转, 不参与 IO)
+//   P1.4 = 工作闪烁指示 (高电平亮; 正常态模式由主机 FT_LED_CFG 配置, 默认 0.5s 翻转; 断联 0.1s 快闪; led_init 推挽, 不参与 IO)
+//   P1.5 = 红外光源 (恒高, ir_light_init 推挽, 不参与 IO)
 //   P1.6 = 加热棒指示 (高电平亮, 跟随 P3.3 原始电平; led_init 推挽, 不参与 IO)
 //
 // 协议: 与 STC32G 主控固件 (spi_stc32_io_master.c) 对齐的可变长子帧
 //   请求 (主->从): [A5, 5A, TYPE, LEN, payload[LEN], CRC8]
 //   应答 (从->主): [A5, TYPE, STATUS, payload, CRC8]
-//   TYPE: 0x01 IO_SYNC / 0x02 PWM_CFG / 0x03 PWM_DUTY / 0x04 ADC_CFG / 0x05 POLL
+//   TYPE: 0x01 IO_SYNC / 0x02 PWM_CFG / 0x03 PWM_DUTY / 0x04 ADC_CFG / 0x05 POLL / 0x06 STATS_CLEAR / 0x07 LED_CFG
 //   CRC8-ATM: poly 0x07, init 0x00, 覆盖 A5..payload 末字节
 //
 #define boolean unsigned char
@@ -142,6 +155,16 @@ code struct PinMap pin_map[PINS_PER_CHANNEL] = {
 #define FT_PWM_DUTY 0x03
 #define FT_ADC_CFG 0x04
 #define FT_POLL 0x05
+#define FT_STATS_CLEAR 0x06 /* 主控重启清统计: 清 tx_err_count (应答 4B 无 payload) */
+#define FT_LED_CFG 0x07     /* 工作指示灯模式: payload LED_MODE(2, 低字节有效); 应答 4B 无 payload */
+// 工作指示灯 (P1.4) 正常态模式 (主机 FT_LED_CFG 下发; 断联快闪不受影响). 表见工作指示灯段.
+#define LED_MODE_BLINK 0 /* 0.5s 亮 / 0.5s 灭 (默认) */
+#define LED_MODE_ON 1    /* 常亮 */
+#define LED_MODE_SLOW 2  /* 1s 亮 / 1s 灭 */
+#define LED_MODE_OFF 3   /* 常灭 */
+#define LED_MODE_COUNT 4
+uint8 led_mode = LED_MODE_BLINK; /* 断电复位回默认 */
+uint8 led_div = 0;               /* 正常态周期内计数 (100ms 节拍) */
 #define FRAME_HDR_REQ0 0xA5
 #define FRAME_HDR_REQ1 0x5A
 #define FRAME_HDR_RSP 0xA5
@@ -372,10 +395,15 @@ uint8 heater_safety_off; /* 1=断连保护触发, 强制加热棒关断 */
 // NTC 100K (Generic 3950) + 4.7k 上拉, NTC 接 GND 拓扑: 温度高=ADC 低, 断线=ADC 趋近 4095.
 // 阈值由 Klipper thermistor 三点表 (25C/100k, 150C/1770, 250C/230) pullup=4700 12-bit 算得:
 //   300C->ADC 90, 280C->ADC 120 (20C 迟滞恢复); 室温25C->ADC3911, 0C->4034, 断线->4095.
+// V2.3.0 对齐 (2026-11-19, klippy(63)(66).log T4 三次 150->300°C 热失控): 阈值 300C/280C ->
+// 290C/270C (线性内插: 290C->ADC 105, 270C->ADC 135, 20C 迟滞不变). 原 300C 与
+// Klipper 主机 max_temp 量程检查同值 -- 主机路径失效时 (末次 OFF 帧丢失卡恒 ON,
+// 实测 192->300 期间主机看门狗 forcing OFF 无效), 本联锁成为唯一防线, 却要烧到 300C
+// 才动作. 290C 仍高于常见打印温度, 若日后用 >270C 高温耗材须回调.
 #define HEATER_NTC_PIN_IDX 1             /* PIN_1 = P3.4 热敏 NTC */
 #define HEATER_NTC_ADC_CHS 12            /* P3.4 -> ADC CHS12 (与 pin_to_adc_chs 一致) */
-#define HEATER_OVERTEMP_ADC 90           /* 300C: ADC 低于此值=超温, 强制关断加热棒 */
-#define HEATER_OVERTEMP_RECOVER_ADC 120  /* ~280C: ADC 升回此值以上才恢复 (迟滞防边界震荡) */
+#define HEATER_OVERTEMP_ADC 105          /* ~290C: ADC 低于此值=超温, 强制关断加热棒 */
+#define HEATER_OVERTEMP_RECOVER_ADC 135  /* ~270C: ADC 升回此值以上才恢复 (迟滞防边界震荡) */
 #define HEATER_OPENWIRE_ADC 4080         /* 断线: ADC 高于此值(趋近4095)=断线, 强制关断; 室温/0C 远低于 */
 #define HEATER_OPENWIRE_RECOVER_ADC 4050 /* ADC 降回此值以下才恢复 (迟滞) */
 uint8 heater_overtemp_off;               /* 1=超温保护触发 (NTC ADC < HEATER_OVERTEMP_ADC) */
@@ -393,7 +421,7 @@ volatile uint16 pwm_counter[PINS_PER_CHANNEL]; // 每引脚独立计数器, ISR 
 
 // ---- ADC (专用小板: 默认启用, 不需上位机 FT_ADC_CFG; 主循环每圈全通道采样, 1ms 取平均) ----
 uint32 adc_avg_timer_id;
-#define ADC_AVG_INTERVAL_US 1000        // 1ms 对各 ADC 引脚取平均写入 adc_val
+#define ADC_AVG_INTERVAL_US 2000        // 2ms 对各 ADC 引脚取平均写入 adc_val
 #define THERMAL_CHECK_INTERVAL_US 10000 // 10ms 慢平均判加热超温/断线 (独立于 ADC 1ms 快平均, 抗 PWM 耦合尖峰)
 // 每引脚 1ms 窗口累加器 (取平均后清零; uint32 防 ~300+样本*4095 溢出)
 uint32 xdata adc_sum[PINS_PER_CHANNEL];
@@ -715,12 +743,67 @@ uint8 build_response(uint8 type)
 uint8 ws2812_mode = 0;    /* PWM_EN bit9 */
 uint8 ws2812_pending = 0; /* 颜色变脏, 主循环 bit-bang */
 
+/* WS2812 报警 (V2.8.0 对齐, 基础版): 加热棒被板载保护强制关断 (超温/热敏断线) 时,
+   小板自行闪红灯 (0.5s 亮 / 0.5s 灭), 覆盖主机下发的颜色; 解除后恢复主机颜色 (未启用
+   WS2812 模式则熄灭). 不依赖主机, 链路断开时仍能指示加热为何被关断.
+   不触发红灯的关断: 链路掉线 (由 P1.4 工作指示灯 0.1s 快闪表示).
+   节拍复用 led_toggle (100ms): 此处只翻转相位并置 ws2812_pending, bit-bang 仍由主循环做
+   (rx_idx==0 时), 不在定时回调里关中断. */
+#define WS2812_ALARM_R 0x50        /* 报警红亮度 (约 31%, 全亮刺眼) */
+#define WS2812_ALARM_HALF_TICKS 5  /* 亮 / 灭各 5 个 100ms 节拍 */
+/* 触发 WS2812 报警的保护: 与 HEATER_FORCED_OFF() 相比不含链路掉线 */
+#define WS2812_ALARM_ACTIVE() (heater_overtemp_off || heater_openwire_off)
+uint8 ws2812_alarm = 0;     /* 1 = 报警中, WS2812 显示报警色 */
+uint8 ws2812_alarm_lit = 0; /* 1 = 报警点亮相位 */
+uint8 ws2812_alarm_div = 0;
+
+void ws2812_alarm_tick(void)
+{
+    if (!ws2812_alarm)
+    {
+        if (!WS2812_ALARM_ACTIVE())
+            return;
+        ws2812_alarm = 1; /* 进入报警: 立即点亮 */
+        ws2812_alarm_lit = 1;
+        ws2812_alarm_div = 0;
+    }
+    else if (!WS2812_ALARM_ACTIVE())
+    {
+        ws2812_alarm = 0; /* 报警解除: 重写主机颜色 (未启用 WS2812 模式则熄灭) */
+    }
+    else
+    {
+        if (++ws2812_alarm_div < WS2812_ALARM_HALF_TICKS)
+            return;
+        ws2812_alarm_div = 0;
+        ws2812_alarm_lit = !ws2812_alarm_lit;
+    }
+    ws2812_pending = 1;
+}
+
 void ws2812_update(void)
 {
-    uint8 r = (uint8)((regs[REG_PIN_F0_BASE + 9] >> 8) & 0xFF); /* F0[9] 高字节 = R */
-    uint8 g = (uint8)(regs[REG_PIN_F0_BASE + 9] & 0xFF);        /* F0[9] 低字节 = G */
-    uint8 b = (uint8)(regs[REG_PIN_F1_BASE + 9] & 0xFF);        /* F1[9] = B */
-    rgb_write(g, r, b);                                         /* GRB 顺序; rgb_write 内部 EA=0/1 */
+    uint8 r, g, b;
+    if (ws2812_alarm)
+    {
+        /* 报警色优先于主机颜色 (报警期间主机改色不会盖掉闪烁) */
+        r = ws2812_alarm_lit ? WS2812_ALARM_R : 0;
+        g = 0;
+        b = 0;
+    }
+    else if (ws2812_mode)
+    {
+        r = (uint8)((regs[REG_PIN_F0_BASE + 9] >> 8) & 0xFF); /* F0[9] 高字节 = R */
+        g = (uint8)(regs[REG_PIN_F0_BASE + 9] & 0xFF);        /* F0[9] 低字节 = G */
+        b = (uint8)(regs[REG_PIN_F1_BASE + 9] & 0xFF);        /* F1[9] = B */
+    }
+    else
+    {
+        r = 0; /* 报警刚解除且主机未启用 WS2812: 熄灭 */
+        g = 0;
+        b = 0;
+    }
+    rgb_write(g, r, b); /* GRB 顺序; rgb_write 内部 EA=0/1 */
 }
 
 void ws2812_init(void)
@@ -825,6 +908,20 @@ void process_request(void)
                     pin_set_mode_hiz(port, pmask);
             }
         }
+    }
+    else if (type == FT_STATS_CLEAR)
+    {
+        /* 主控重启清链路统计: 清累计请求丢包数 (tx_err_count 跨主控重启残留, 会经
+           FT_POLL 回填主控 ch_tx_loss 污染新会话丢包率), STC_IO_STATS 从主控固件
+           重启起重新计. 主控 channels_init 置 DIRTY_STATS_CLEAR, 使能后首帧发本类型,
+           ACK 才清脏 (失败重发, 保障送达). */
+        tx_err_count = 0;
+    }
+    else if (type == FT_LED_CFG && len >= 2)
+    {
+        /* payload: LED_MODE(2, 低字节有效): 工作指示灯正常态模式, 越界值回落默认闪烁 */
+        led_mode = (rx_buf[p + 1] < LED_MODE_COUNT) ? rx_buf[p + 1] : LED_MODE_BLINK;
+        led_div = 0; /* 模式变更, 相位从头开始 */
     }
     /* FT_POLL: 无 payload, 仅回 INPUT+ADC_VAL */
 
@@ -1142,16 +1239,42 @@ void heater_thermal_tick(void)
 //========================================================================
 // ---------------------- 工作指示灯 (P1.4 闪烁 / P1.6 加热指示) --------
 //========================================================================
-// P1.4 接工作指示, 每 0.5s 翻转一次 (1Hz), 表示程序正常运行 (JSTime 驱动).
+// P1.4 接工作指示: 链路断联 (heater_safety_off, 含换接挂起静默期) 改 0.1s 快闪 (10Hz),
+// 现场一眼分辨"在跑但没连上" (多热端换接排障用); 正常态的模式由主机配置 (FT_LED_CFG,
+// 断电复位回默认 BLINK): BLINK 0.5s 翻转 (1Hz, 原行为) / ON 常亮 / SLOW 慢闪 / OFF 常灭.
+// 实现以 100ms 固定节拍 + 模式表 {周期, 点亮时长} (单位: 节拍数), 断联时每拍翻转.
 // P1.6 接加热棒指示, 由主循环跟随 P3.3 (加热棒) 原始电平:
 //   加热棒开则亮, 关则灭; 若加热棒走 PWM 则按 PWM 频率闪 (跟随原始电平, 用户确认).
 // 两脚均推挽输出, 不在 IO 引脚映射表 (PIN_VALID_MASK) 内, 不与 IO/PWM/ADC 冲突.
+// 模式号 LED_MODE_* 与 led_mode/led_div 定义在帧类型段 (process_request 要用).
 uint32 ledTimerId = 0;
+struct LedPattern
+{
+    uint8 period; /* 周期 (100ms 节拍数) */
+    uint8 on;     /* 每周期点亮时长 (100ms 节拍数) */
+};
+code struct LedPattern led_pattern[LED_MODE_COUNT] = {
+    {10, 5},  /* BLINK */
+    {1, 1},   /* ON */
+    {20, 10}, /* SLOW */
+    {1, 0}    /* OFF */
+};
 void led_toggle(void)
 {
-    LED_PIN = !LED_PIN; /* P1.4 闪烁; LED1(P1.6)由主循环跟随加热棒, 不在此翻转 */
+    ws2812_alarm_tick(); /* WS2812 报警闪烁共用本 100ms 节拍 (只置 pending, 不在此 bit-bang) */
+    if (heater_safety_off)
+    {
+        /* 断联: 0.1s 快闪 (恢复后 led_div 重新计数) */
+        LED_PIN = !LED_PIN;
+        led_div = 0;
+        return;
+    }
+    led_div++;
+    if (led_div >= led_pattern[led_mode].period)
+        led_div = 0;
+    LED_PIN = (led_div < led_pattern[led_mode].on);
 }
-// 初始化 LED: P1.4(闪烁) + P1.6(加热指示) 推挽输出, 起始灭, 注册 500ms 翻转回调.
+// 初始化 LED: P1.4(闪烁) + P1.6(加热指示) 推挽输出, 起始灭, 注册 100ms 翻转回调.
 // 注意: P3.4 是热敏 NTC (ADC 输入), 此处不再碰 (主板曾用 P3.4 做 LED2, 喷头板不可).
 void led_init(void)
 {
@@ -1163,7 +1286,19 @@ void led_init(void)
     P1M0 |= m2;  /* P1.4 推挽 */
     LED_PIN = 0; /* 起始灭 */
     LED1_PIN = 0;
-    ledTimerId = setInterval(led_toggle, 500);
+    ledTimerId = setInterval(led_toggle, 100);
+}
+
+// P1.5 接红外光源 (IR LED 恒亮), 为红外传感器提供光源: 推挽输出恒高.
+// 推挽强驱动: 准双向内部弱上拉 (~百uA) 驱不动 LED; 锁存器先置 1 (System_Init
+// 已 P1=0xFF, 本就为 1) 再切推挽, 切换瞬间无低毛刺, 上电即输出高.
+// 不在 IO 引脚映射表 (PIN_VALID_MASK) 内, 不与 IO/PWM/ADC 冲突.
+void ir_light_init(void)
+{
+    uint8 m = 1 << 5; /* P1.5 */
+    P1 |= m;          /* 锁存器=1, 先于切推挽 (避免瞬间输出旧值) */
+    P1M1 &= ~m;
+    P1M0 |= m;        /* P1.5 推挽 (M1=0,M0=1) */
 }
 //========================================================================
 // ---------------------- 工作指示灯  结束--------------------------------
@@ -1206,6 +1341,11 @@ void System_Init(void)
     heater_overtemp_off = 0;
     heater_openwire_off = 0;
     last_rx_ok_us = 0;
+    led_mode = LED_MODE_BLINK; /* 工作指示灯默认 0.5s 翻转 (主机可经 FT_LED_CFG 改) */
+    led_div = 0;
+    ws2812_alarm = 0;
+    ws2812_alarm_lit = 0;
+    ws2812_alarm_div = 0;
 }
 
 void main(void)
@@ -1221,6 +1361,7 @@ void main(void)
     EA = 1; /* 开总中断 */
     /* 工作指示灯: P1.4 每 0.5s 翻转 (JSTime 驱动); P1.6 加热指示由主循环跟随加热棒 */
     led_init();
+    ir_light_init(); /* P1.5 红外光源恒亮 (推挽高, 为红外传感器提供光源) */
     ws2812_init(); /* WS2812 (P3.7) 数据线推挽初始化 */
     /* ADC: 专用小板默认启用, 主循环每圈采全部使能脚 (最大化密度), 1ms 取平均写入 adc_val */
     adc_avg_timer_id = setInterval_us(adc_avg_update, ADC_AVG_INTERVAL_US);
